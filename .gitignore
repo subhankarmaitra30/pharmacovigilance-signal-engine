@@ -1,0 +1,17 @@
+# Raw and processed clinical data (never commit raw datasets to Git)
+data/raw/*
+!data/raw/SHA256SUMS.txt
+data/processed/*
+
+# Python artifacts & environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Jupyter & Editor clutter
+.ipynb_checkpoints/
+.vscode/
+.DS_Store

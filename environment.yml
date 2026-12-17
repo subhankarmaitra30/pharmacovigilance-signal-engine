@@ -1,0 +1,19 @@
+name: pv_engine
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+  - conda
+dependencies:
+  - jupytext
+  - matplotlib=3.9.2
+  - scipy=1.14.1
+  - statsmodels
+  - ipykernel
+  - pyarrow
+  - numpy=2.1.0
+  - pandas=2.2.3
+  - seaborn
+  - pytest
+  - python=3.12
+prefix: /home/subhankar/miniconda3/envs/pv_engine
