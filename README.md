@@ -45,7 +45,7 @@ Exposes and reconciles 15,236 partial-delta follow-up reports (`ORDER` vs. chron
 ![Stage II Relational Pitfall Audit](reports/figures/fig02_relational_pitfall_audit.png)
 
 ### Stage III — Vectorized FDA/WHO Disproportionality Signal Scan (PRR, ROR & BH-FDR)
-Mitigates 2021 COVID-19 masking bias via mutually exclusive within-class contrasts (**Viral-Vector `JANSSEN` vs. mRNA** and **`PFIZER-BIONTECH` vs. `MODERNA`**) plus cross-class and `VARZOS` positive-control scans, enforcing $a \ge 3$, $\text{PRR} \ge 2.0$, $\chi^2_{\text{Yates}} \ge 4.0$, $\text{ROR}_{95\%\text{ lower}} > 1.0$, and **Benjamini-Hochberg FDR $q < 0.01$**.
+Mitigates 2021 COVID-19 masking bias via mutually exclusive within-class contrasts (**Viral-Vector `JANSSEN` vs. mRNA** and **`PFIZER-BIONTECH` vs. `MODERNA`**) plus cross-class and `VARZOS` positive-control scans, enforcing $a \ge 3$, $\text{PRR} \ge 2.0$, $\chi^2_{\text{Yates}} \ge 4.0$, $`\text{ROR}_{95\%\text{ lower}} > 1.0`$, and **Benjamini-Hochberg FDR $q < 0.01$**.
 
 ![Stage III Disproportionality Volcano Scan](reports/figures/fig03_disproportionality_volcano.png)
 
