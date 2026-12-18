@@ -1,2 +1,1 @@
-*.ipynb linguist-vendored linguist-generated=true linguist-detectable=false
-notebooks/*.ipynb linguist-vendored linguist-generated=true linguist-detectable=false
+*.ipynb linguist-vendored
