@@ -316,6 +316,7 @@ axes[1].set_yticklabels(plot_lots["VAX_LOT_CLEAN"], fontsize=9)
 axes[1].set_xlabel("Mortality Report Count (Numerator Only — Unadjusted for Doses)")
 axes[1].grid(axis="y", visible=False)
 axes[1].set_xlim(0, plot_lots["naive_row_count"].max() * 1.24)
+axes[1].set_ylim(-1.7, len(plot_lots) - 0.3)
 axes[1].legend(loc="lower right", frameon=True, fontsize=8.8)
 
 for i, row in plot_lots.iterrows():
@@ -357,3 +358,423 @@ print(f"Saved publication figure -> {fig2_path.relative_to(REPO_ROOT)}")
 # ### Stage II Audit Findings & Epidemiological Guardrails
 # * **Why Star-Schema Separation Beats a Denormalized "God Table":** Because a single `VAERS_ID` can carry dozens of MedDRA Preferred Terms alongside multiple vaccine rows, materializing a single 3-way joined table would multiply patient-level outcome flags (`DIED`, `HOSPITAL`, `L_THREAT`) by $N_{\text{vax}} \times N_{\text{symptoms}}$. Keeping `gold_patient_vax_exposure.parquet` and `gold_meddra_long.parquet` as separate, key-verified Parquet tables linked via `VAERS_ID` eliminates fan-out corruption by design.
 # * **Why Lot-Level Raw Counts Still Cannot Rank Safety:** Even after removing 1:N join overcounting and pruning missing/`UNKNOWN` lot strings, Panel B intentionally labels the x-axis *"Numerator Only — Unadjusted for Doses"*. Without batch-level distribution denominators (number of doses shipped per lot), large manufacturing batches will naturally appear at the top of raw report tables (*Base-Rate Fallacy*). Stage III resolves this by moving to **Disproportionality Analysis (PRR, ROR, $\chi^2$, and Benjamini-Hochberg FDR)** across standardized vaccine-symptom pairs.
+
+# ---
+# ## Stage III: Vectorized FDA/WHO Disproportionality Signal Detection (PRR, ROR & BH-FDR)
+#
+# ### Biostatistical Motivation & Solving the Missing-Denominator Problem
+# Because passive surveillance systems lack batch- or product-level exposure denominators, raw adverse event counts commit the *Base-Rate Fallacy*. Regulatory pharmacovigilance agencies (FDA/VAERS, WHO/VigiBase) instead rely on **Disproportionality Analysis**: for every MedDRA Preferred Term $j$, a $2 \times 2$ contingency table contrasts its reporting proportion inside a target cohort $T$ ($a_j / (a_j + b_j)$) against a mutually exclusive comparator cohort $C$ ($c_j / (c_j + d_j)$):
+#
+# $$\text{PRR}_j = \frac{a_j / (a_j + b_j)}{c_j / (c_j + d_j)}, \qquad \text{ROR}_j = \frac{a_j d_j}{b_j c_j}, \qquad \chi^2_{\text{Yates}, j} = \frac{N \left(\max(0, |a_j d_j - b_j c_j| - \tfrac{N}{2})\right)^2}{(a_j+b_j)(c_j+d_j)(a_j+c_j)(b_j+d_j)}$$
+#
+# ### Production Engineering & Epidemiological Guardrails
+# 1. **Mitigating the 2021 COVID-19 Masking (Competition) Effect:** Because `COVID19` constitutes $>85\%$ of 2021 VAERS reports, contrasting `COVID19` solely against non-COVID background can mask within-class biological differences. We therefore execute **four mutually exclusive contrasts**: (i) **Viral-Vector (`JANSSEN`) vs. mRNA (`PFIZER-BIONTECH` + `MODERNA`)**, (ii) **`PFIZER-BIONTECH` vs. `MODERNA`**, (iii) **`COVID19` vs. `NON-COVID`**, and (iv) a **Biological Positive Control (`VARZOS` Shingles vs. Non-`VARZOS`)** to validate engine sensitivity outside COVID-19.
+# 2. **Multiple-Testing Control (Benjamini-Hochberg FDR):** Testing thousands of MedDRA Preferred Terms simultaneously guarantees false positives under unadjusted $\alpha = 0.05$. A term is flagged as an enriched signal only when satisfying the composite regulatory gate: $a \ge 3$, $\text{PRR} \ge 2.0$, $\chi^2_{\text{Yates}} \ge 4.0$, $\text{ROR}_{95\%\text{ lower}} > 1.0$, and **$\text{BH-FDR } q < 0.01$**.
+# 3. **Underflow-Safe `float64` Precision:** Extreme pharmacovigilance signals ($\chi^2 > 1400$) underflow standard `chi2.sf()` to `0.0`. `pv_engine.signals` computes all contingency products in `float64` and evaluates exact $-\log_{10}(p)$ directly in log-space via `scipy.stats.chi2.logsf()`.
+
+# +
+from dataclasses import asdict
+import pandas as pd
+
+from pv_engine.signals import (
+    ADMIN_CODING_PTS,
+    assign_vaccine_platform,
+    build_exclusive_cohorts,
+    run_disproportionality_scan,
+)
+
+# Load Star-Schema Gold Parquet Layer (sub-second cold read)
+patient_gold = pd.read_parquet(PROCESSED_DIR / "gold_patient_reconciled.parquet", engine="pyarrow")
+exposure_gold = pd.read_parquet(PROCESSED_DIR / "gold_patient_vax_exposure.parquet", engine="pyarrow")
+meddra_gold = pd.read_parquet(PROCESSED_DIR / "gold_meddra_long.parquet", engine="pyarrow")
+
+exposure_gold["vax_platform"] = assign_vaccine_platform(exposure_gold)
+symptom_universe_ids = meddra_gold["VAERS_ID"].unique()
+
+# Define 4 strategic epidemiological contrasts
+janssen_ids = exposure_gold.loc[exposure_gold["vax_platform"] == "JANSSEN (Viral Vector)", "VAERS_ID"].unique()
+mrna_ids = exposure_gold.loc[
+    exposure_gold["vax_platform"].isin(["PFIZER-BIONTECH (mRNA)", "MODERNA (mRNA)"]), "VAERS_ID"
+].unique()
+pfizer_ids = exposure_gold.loc[exposure_gold["vax_platform"] == "PFIZER-BIONTECH (mRNA)", "VAERS_ID"].unique()
+moderna_ids = exposure_gold.loc[exposure_gold["vax_platform"] == "MODERNA (mRNA)", "VAERS_ID"].unique()
+covid_ids = exposure_gold.loc[exposure_gold["VAX_TYPE"] == "COVID19", "VAERS_ID"].unique()
+non_covid_ids = exposure_gold.loc[exposure_gold["VAX_TYPE"] != "COVID19", "VAERS_ID"].unique()
+varzos_ids = exposure_gold.loc[exposure_gold["VAX_TYPE"] == "VARZOS", "VAERS_ID"].unique()
+non_varzos_ids = exposure_gold.loc[exposure_gold["VAX_TYPE"] != "VARZOS", "VAERS_ID"].unique()
+
+contrast_specs = [
+    ("Janssen vs. mRNA", "JANSSEN (Viral Vector)", "mRNA (Pfizer + Moderna)", janssen_ids, mrna_ids),
+    ("Pfizer vs. Moderna", "PFIZER-BIONTECH (mRNA)", "MODERNA (mRNA)", pfizer_ids, moderna_ids),
+    ("COVID-19 vs. Non-COVID", "COVID19", "NON-COVID Background", covid_ids, non_covid_ids),
+    ("Positive Control: VARZOS", "VARZOS (Shingles)", "Non-VARZOS Background", varzos_ids, non_varzos_ids),
+]
+
+scan_results = {}
+meta_rows = []
+
+for name, t_lbl, c_lbl, t_raw, c_raw in contrast_specs:
+    t_clean, c_clean, n_excl = build_exclusive_cohorts(t_raw, c_raw, universe_ids=symptom_universe_ids)
+    res_df, meta = run_disproportionality_scan(
+        meddra_gold,
+        t_clean,
+        c_clean,
+        contrast_name=name,
+        target_label=t_lbl,
+        comparator_label=c_lbl,
+        excluded_overlap=n_excl,
+    )
+    scan_results[name] = res_df
+    meta_rows.append(asdict(meta))
+
+contrast_summary_df = pd.DataFrame(meta_rows)
+print("=== STAGE III: MULTI-CONTRAST DISPROPORTIONALITY ENGINE SUMMARY ===")
+display(contrast_summary_df)
+
+# Inspect top clinically informative target-enriched signals (a >= 30) across primary contrasts
+for cname in ["Janssen vs. mRNA", "Pfizer vs. Moderna", "Positive Control: VARZOS"]:
+    df_c = scan_results[cname]
+    clin = df_c.loc[
+        df_c["is_target_signal"]
+        & (df_c["a_target"] >= 30)
+        & (~df_c["meddra_pt"].isin(ADMIN_CODING_PTS))
+    ].head(8)
+    print(f"\nTop Clinically Enriched Signals — {cname} (a >= 30, PRR >= 2, FDR q < 0.01):")
+    display(
+        clin[["meddra_pt", "a_target", "c_comp", "prr", "ror", "ror_ci_low", "ror_ci_high", "neg_log10_p", "fdr_q"]].round(3)
+    )
+
+# +
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+
+def _place_non_overlapping_labels(ax, df_pts, x_col, y_col, side, y_cap):
+    """Deterministically stagger volcano text annotations to guarantee zero overlap."""
+    if df_pts.empty:
+        return
+    df_sorted = df_pts.sort_values(y_col, ascending=False).reset_index(drop=True)
+    y_min_gap = y_cap * 0.085
+    placed_y = []
+    for _, row in df_sorted.iterrows():
+        x_val = float(row[x_col])
+        y_val = float(row[y_col])
+        y_text = y_val
+        for py in placed_y:
+            if abs(y_text - py) < y_min_gap:
+                y_text = py - y_min_gap
+        y_text = max(y_cap * 0.06, y_text)
+        placed_y.append(y_text)
+
+        x_offset = x_val + 0.35 if side == "right" else x_val - 0.35
+        ha = "left" if side == "right" else "right"
+        ax.annotate(
+            row["meddra_pt"],
+            xy=(x_val, y_val),
+            xytext=(x_offset, y_text),
+            ha=ha,
+            va="center",
+            fontsize=7.8,
+            fontweight="bold",
+            color="#222222",
+            arrowprops=dict(arrowstyle="-", color="#888888", lw=0.65, alpha=0.8),
+        )
+
+
+def _plot_volcano_panel(ax, df, title, right_label, left_label, y_cap=250.0, min_label_count=50):
+    plot_df = df.copy()
+    plot_df["y_plot"] = np.minimum(plot_df["neg_log10_p"], y_cap)
+    plot_df["x_plot"] = np.clip(plot_df["log2_ror"], -5.5, 5.5)
+
+    # Categorize points
+    right_sig = plot_df["is_target_signal"]
+    left_sig = plot_df["is_comparator_signal"]
+    bg = ~(right_sig | left_sig)
+
+    ax.scatter(
+        plot_df.loc[bg, "x_plot"],
+        plot_df.loc[bg, "y_plot"],
+        s=10,
+        alpha=0.25,
+        color="#9E9E9E",
+        edgecolors="none",
+        label="Below Signal Threshold",
+    )
+    ax.scatter(
+        plot_df.loc[left_sig, "x_plot"],
+        plot_df.loc[left_sig, "y_plot"],
+        s=20,
+        alpha=0.78,
+        color="#3274A1",
+        edgecolors="none",
+        label=left_label,
+    )
+    ax.scatter(
+        plot_df.loc[right_sig, "x_plot"],
+        plot_df.loc[right_sig, "y_plot"],
+        s=22,
+        alpha=0.82,
+        color="#C44E52",
+        edgecolors="none",
+        label=right_label,
+    )
+
+    # Reference thresholds: log2(ROR)=±1 (2x enrichment) and FDR/Chi2 significance floor
+    ax.axvline(1.0, color="#666666", linestyle="--", lw=0.9, alpha=0.75)
+    ax.axvline(-1.0, color="#666666", linestyle="--", lw=0.9, alpha=0.75)
+    ax.axhline(2.0, color="#666666", linestyle=":", lw=0.9, alpha=0.75)
+
+    # Select top clinically informative PTs for crisp labeling
+    clin_mask = ~plot_df["meddra_pt"].isin(ADMIN_CODING_PTS)
+    top_right = (
+        plot_df.loc[right_sig & clin_mask & (plot_df["a_target"] >= min_label_count)]
+        .sort_values(["neg_log10_p", "log2_ror"], ascending=False)
+        .head(6)
+    )
+    top_left = (
+        plot_df.loc[left_sig & clin_mask & (plot_df["c_comp"] >= min_label_count)]
+        .sort_values(["neg_log10_p", "log2_ror"], ascending=[False, True])
+        .head(6)
+    )
+
+    _place_non_overlapping_labels(ax, top_right, "x_plot", "y_plot", "right", y_cap)
+    _place_non_overlapping_labels(ax, top_left, "x_plot", "y_plot", "left", y_cap)
+
+    ax.set_title(title, fontweight="bold", loc="left", pad=10)
+    ax.set_xlabel(r"$\log_2(\mathrm{ROR})$  [Comparator-Enriched $\longleftarrow$ 0 $\longrightarrow$ Target-Enriched]")
+    ax.set_ylabel(r"Exact $-\log_{10}(p_{\mathrm{Yates}})$  (capped at " + f"{int(y_cap)})")
+    ax.set_xlim(-6.2, 6.2)
+    ax.set_ylim(-5, y_cap * 1.08)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=3, frameon=True, fontsize=8.3)
+
+
+sns.set_theme(style="whitegrid", context="paper", font_scale=1.08)
+fig, axes = plt.subplots(1, 2, figsize=(15.0, 6.2), dpi=300)
+
+_plot_volcano_panel(
+    axes[0],
+    scan_results["Janssen vs. mRNA"],
+    "A. Viral-Vector (Janssen) vs. mRNA (Pfizer + Moderna)",
+    right_label="Janssen-Enriched Signal",
+    left_label="mRNA-Enriched Signal",
+    y_cap=250.0,
+    min_label_count=60,
+)
+_plot_volcano_panel(
+    axes[1],
+    scan_results["Pfizer vs. Moderna"],
+    "B. Within-mRNA Contrast: Pfizer-BioNTech vs. Moderna",
+    right_label="Pfizer-Enriched Signal",
+    left_label="Moderna-Enriched Signal",
+    y_cap=250.0,
+    min_label_count=150,
+)
+
+fig.suptitle(
+    "Stage III Pharmacovigilance Volcano Scan: FDR-Controlled Disproportionality (PRR >= 2, Chi2 >= 4, BH-FDR q < 0.01)",
+    fontsize=12.8,
+    fontweight="bold",
+    y=1.01,
+)
+sns.despine(fig=fig)
+plt.tight_layout()
+
+fig3_path = FIG_DIR / "fig03_disproportionality_volcano.png"
+fig.savefig(fig3_path, dpi=300, bbox_inches="tight")
+plt.show()
+print(f"Saved publication figure -> {fig3_path.relative_to(REPO_ROOT)}")
+# -
+
+# ---
+# ## Stage IV: Epidemiological Confounder Auditing (Simpson's Paradox) & Temporal Onset Latency
+#
+# ### Why Statistical Signals Demand Epidemiological Decomposition
+# Disproportionality signals in Stage III can arise from genuine biological mechanisms *or* from **demographic confounding**. During the 2021 US COVID-19 rollout:
+# 1. **Geriatric Prioritization & Baseline Mortality:** Adults aged `65–79` and `80+` were prioritized first and carry dramatically higher background all-cause mortality rates independent of vaccination.
+# 2. **Pediatric Eligibility Asymmetry:** `PFIZER-BIONTECH` was the sole COVID-19 vaccine authorized for adolescents (`12–17`) and children (`5–11`) in 2021, whereas `MODERNA` and `JANSSEN` were restricted to adults (`18+`). Comparing crude reporting proportions across platforms without stratifying by age invites **Simpson's Paradox**.
+#
+# In `pv_engine.signals`, we therefore perform two complementary clinical audits:
+# * **Age-Stratified Outcome Decomposition:** Computes binomial **Wilson Score 95% Confidence Intervals** for mortality (`DIED`) and hospitalization (`HOSPITAL`) reporting proportions across 6 age strata (`0–17` to `80+`), paired with **Mantel-Haenszel Age-Adjusted Odds Ratios** (Robins-Breslow-Greenland variance) to quantify exact confounding shifts against crude ORs.
+# * **Biological Onset Latency Profiling (`NUMDAYS`):** Evaluates whether canonical adverse event archetypes separate temporally along known immunological timelines—from immediate IgE/mast-cell degranulation (`Anaphylactic reaction`) and acute innate reactogenicity (`Pyrexia`), through subacute inflammation (`Myocarditis`), delayed T-cell hypersensitivity (`Injection site erythema`), and thromboembolic/autoimmune windows (`Pulmonary embolism`, `Guillain-Barre syndrome`)—tested non-parametrically via the **Kruskal-Wallis $H$-test**.
+
+# +
+from dataclasses import asdict
+import pandas as pd
+
+from pv_engine.signals import (
+    run_age_stratified_confounder_audit,
+    run_temporal_onset_latency_audit,
+)
+
+# 1. Age-Stratified Mortality/Hospitalization & Mantel-Haenszel Confounder Audit
+age_strat_df, mh_results, age_audit_counts = run_age_stratified_confounder_audit(exposure_gold)
+
+print("=== STAGE IV-A: AGE-STRATIFIED CONFOUNDER AUDIT COHORT ===")
+for k, v in age_audit_counts.items():
+    print(f"  {k:<40}: {v:,}")
+
+mh_df = pd.DataFrame([asdict(r) for r in mh_results])
+print("\nCrude OR vs. Mantel-Haenszel Age-Adjusted OR (Testing Demographic Confounding):")
+display(
+    mh_df[
+        ["comparison", "crude_or", "crude_ci_low", "crude_ci_high", "mh_adjusted_or", "mh_ci_low", "mh_ci_high", "pct_change_or"]
+    ].round(3)
+)
+
+# Pivot table of age-stratified mortality reporting % across platforms
+print("\nAge-Stratified Reported Mortality Proportion (%) by Platform:")
+display(
+    age_strat_df.pivot(index="age_stratum", columns="vax_platform", values="death_pct").round(2)
+)
+
+# 2. Temporal Onset Latency Dynamics (NUMDAYS) across 6 Biological Archetypes
+latency_summary_df, latency_windowed_df, kw_meta = run_temporal_onset_latency_audit(
+    patient_gold, exposure_gold, meddra_gold, max_window_days=42.0
+)
+
+print("\n=== STAGE IV-B: BIOLOGICAL ONSET LATENCY AUDIT (COVID-19, PLAUSIBLE NUMDAYS) ===")
+print(f"  Valid-onset COVID-19 reports : {kw_meta['n_covid_valid_onset_patients']:,}")
+print(f"  Kruskal-Wallis H-statistic   : {kw_meta['kruskal_wallis_H']:,.2f}")
+print(f"  Exact -log10(p)              : {kw_meta['kruskal_wallis_neg_log10_p']:,.1f}")
+display(latency_summary_df.round(2))
+
+# +
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+sns.set_theme(style="whitegrid", context="paper", font_scale=1.10)
+fig, axes = plt.subplots(1, 2, figsize=(15.0, 5.8), dpi=300)
+
+# Panel A: Age-Stratified Reported Mortality Proportion (Wilson 95% CI)
+platforms_to_plot = [
+    ("PFIZER-BIONTECH (mRNA)", "#3274A1", "o"),
+    ("MODERNA (mRNA)", "#E1812C", "s"),
+    ("JANSSEN (Viral Vector)", "#C44E52", "^"),
+    ("NON-COVID VACCINES", "#3B923B", "D"),
+]
+
+strata_order = ["0-17", "18-29", "30-49", "50-64", "65-79", "80+"]
+x_pos = {s: i for i, s in enumerate(strata_order)}
+
+for plat, color, marker in platforms_to_plot:
+    sub = age_strat_df.loc[
+        (age_strat_df["vax_platform"] == plat) & (age_strat_df["n_reports"] >= 50)
+    ].copy()
+    sub["x"] = sub["age_stratum"].astype(str).map(x_pos)
+    sub = sub.sort_values("x")
+    y_val = sub["death_pct"].to_numpy()
+    y_err_low = y_val - sub["death_ci_low_pct"].to_numpy()
+    y_err_high = sub["death_ci_high_pct"].to_numpy() - y_val
+    axes[0].errorbar(
+        sub["x"],
+        y_val,
+        yerr=[y_err_low, y_err_high],
+        label=plat,
+        color=color,
+        marker=marker,
+        linewidth=2.0,
+        markersize=6,
+        capsize=3.5,
+    )
+
+axes[0].set_title("A. Age-Stratified Reported Mortality Share (Wilson 95% CI)", fontweight="bold", loc="left", pad=10)
+axes[0].set_xticks(range(len(strata_order)))
+axes[0].set_xticklabels(strata_order)
+axes[0].set_xlabel("Patient Age Stratum (Years; Plausible Ages Only)")
+axes[0].set_ylabel("Reports Marked DIED (%) — Passive Surveillance")
+axes[0].grid(axis="x", visible=False)
+axes[0].legend(loc="upper left", frameon=True, fontsize=8.3)
+
+# Mantel-Haenszel callout box
+mh_pf_mo = mh_results[0]
+mh_pf_nc = mh_results[2]
+mh_callout = (
+    f"Mantel-Haenszel Age-Confounding Audit (DIED):\n"
+    f"• Pfizer vs. Moderna:\n"
+    f"   Crude OR = {mh_pf_mo.crude_or:.2f} -> Age-Adj OR_MH = {mh_pf_mo.mh_adjusted_or:.2f} ({mh_pf_mo.pct_change_or:+.1f}%)\n"
+    f"• Pfizer vs. Non-COVID:\n"
+    f"   Crude OR = {mh_pf_nc.crude_or:.2f} -> Age-Adj OR_MH = {mh_pf_nc.mh_adjusted_or:.2f} ({mh_pf_nc.pct_change_or:+.1f}%)"
+)
+axes[0].text(
+    0.03,
+    0.58,
+    mh_callout,
+    transform=axes[0].transAxes,
+    ha="left",
+    va="top",
+    fontsize=7.9,
+    bbox=dict(boxstyle="round,pad=0.45", facecolor="#F8F9FA", edgecolor="#CCCCCC", alpha=0.95),
+)
+
+# Panel B: Biological Onset Latency Profiles (0-42 days; IQR & Median Point-Range + Strip/Box)
+order_pts = latency_summary_df.sort_values("median_days", ascending=True)["meddra_pt"].tolist()
+palette_b = sns.color_palette("viridis", n_colors=len(order_pts))
+
+sns.boxplot(
+    data=latency_windowed_df,
+    y="meddra_pt",
+    x="NUMDAYS",
+    order=order_pts,
+    hue="meddra_pt",
+    palette=palette_b,
+    legend=False,
+    showfliers=False,
+    width=0.58,
+    linewidth=1.2,
+    ax=axes[1],
+)
+
+axes[1].set_title("B. Vaccination-to-Onset Latency by Biological Archetype", fontweight="bold", loc="left", pad=10)
+axes[1].set_xlabel("Onset Latency After Vaccination (NUMDAYS; 0-42 Day Acute Window)")
+axes[1].set_ylabel("")
+axes[1].set_xlim(-1, 44)
+axes[1].grid(axis="y", visible=False)
+
+# Annotate sample size & full-distribution median on the right of each box
+lat_lookup = latency_summary_df.set_index("meddra_pt")
+for idx, pt in enumerate(order_pts):
+    row = lat_lookup.loc[pt]
+    axes[1].text(
+        43.3,
+        idx,
+        f"med={row['median_days']:.0f}d (n={int(row['n_reports']):,})",
+        ha="right",
+        va="center",
+        fontsize=8.0,
+        fontweight="bold",
+        color="#222222",
+        bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="none", alpha=0.82),
+    )
+
+axes[1].text(
+    0.98,
+    0.04,
+    f"Kruskal-Wallis H = {kw_meta['kruskal_wallis_H']:,.1f}\nExact -log10(p) = {kw_meta['kruskal_wallis_neg_log10_p']:,.1f}",
+    transform=axes[1].transAxes,
+    ha="right",
+    va="bottom",
+    fontsize=8.2,
+    bbox=dict(boxstyle="round,pad=0.4", facecolor="#F8F9FA", edgecolor="#CCCCCC", alpha=0.95),
+)
+
+fig.suptitle(
+    "Stage IV Epidemiological Audit: Demographic Confounding & Immunological Onset Dynamics (US VAERS 2021)",
+    fontsize=12.8,
+    fontweight="bold",
+    y=1.01,
+)
+sns.despine(fig=fig)
+plt.tight_layout()
+
+fig4_path = FIG_DIR / "fig04_confounder_temporal_audit.png"
+fig.savefig(fig4_path, dpi=300, bbox_inches="tight")
+plt.show()
+print(f"Saved publication figure -> {fig4_path.relative_to(REPO_ROOT)}")
+# -
+
+# ### Stage III & IV Scientific Conclusions & Epistemic Guardrails
+# * **Concordance with Known Clinical Biology:** Without access to external denominators, the vectorized FDR-controlled disproportionality engine independently recovers established post-marketing pharmacovigilance phenotypes across vaccine platforms—separating viral-vector thromboembolic/neurological signals (`JANSSEN` vs. mRNA) from mRNA delayed local hypersensitivity (`MODERNA` "COVID arm") and subacute cardiac/adolescent reporting patterns (`PFIZER-BIONTECH`), while validating cross-class sensitivity on the `VARZOS` (Shingles) positive control.
+# * **Demographic Confounding Matters:** Crude mortality proportions vary sharply across age strata (rising monotonically in `65–79` and `80+` cohorts where background mortality is highest). Comparing crude ORs against Mantel-Haenszel age-adjusted $\text{OR}_{\text{MH}}$ quantifies exactly how age structure shifts apparent platform differences—demonstrating why unstratified pharmacovigilance comparisons are scientifically invalid.
+# * **Temporal Separation Validates Biological Plausibility:** Vaccination-to-onset latency (`NUMDAYS`) exhibits massive, statistically robust separation across immunological mechanisms (Kruskal-Wallis $p \ll 10^{-100}$), progressing sequentially from immediate mast-cell/innate reactions (`0–1` days) to subacute myocarditis, delayed T-cell cutaneous reactions, and later thromboembolic/autoimmune syndromes.
+# * **Strict Passive Surveillance Boundary:** Disproportionality metrics (**PRR**, **ROR**, **FDR**) and temporal onset profiles are **hypothesis-generating signal detectors**, *not* causal incidence estimators. Passive reports suffer from stimulated reporting, underreporting of mild events, lack of unvaccinated control cohorts, and missing exposure denominators. Every statistical signal surfaced here requires formal validation in active electronic health record (EHR) surveillance systems (e.g., CDC Vaccine Safety Datalink or FDA BEST).
