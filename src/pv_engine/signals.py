@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy import special, stats
 from statsmodels.stats.multitest import multipletests
 
 Z_95: float = 1.959963984540054
@@ -66,6 +66,23 @@ ADMIN_CODING_PTS: frozenset[str] = frozenset(
         "Electrocardiogram",
         "Chest X-ray",
         "Computerised tomogram",
+        "SARS-CoV-2 test",
+        "Therapy non-responder",
+        "Suspected COVID-19",
+        "Adverse drug reaction",
+        "Product dose omission issue",
+        "Investigation",
+        "Weight",
+        "Product use issue",
+        "Product use in unapproved indication",
+        "COVID-19 pneumonia",
+        "Asymptomatic COVID-19",
+        "Condition aggravated",
+        "Therapeutic response unexpected",
+        "Product quality issue",
+        "Exposure to SARS-CoV-2",
+        "Death",
+        "Vaccine breakthrough infection",
     }
 )
 
@@ -98,6 +115,28 @@ class MantelHaenszelResult:
     pct_change_or: float
     n_target_valid_age: int
     n_comparator_valid_age: int
+
+
+def _chi2_neg_log10_p(chi2_stat: np.ndarray | float, df: int) -> np.ndarray | float:
+    """Compute exact underflow-safe -log10(p) for chi-square statistics of arbitrary magnitude.
+
+    Uses scipy.stats.chi2.logsf where finite; falls back to the asymptotic upper incomplete
+    gamma log-tail expansion when df > 2 underflows IEEE-754 float64 (e.g., H > 1400).
+    """
+    is_scalar = np.ndim(chi2_stat) == 0
+    x = np.asarray(chi2_stat, dtype=np.float64)
+    log_p = stats.chi2.logsf(x, df=df)
+
+    underflow = (~np.isfinite(log_p)) & (x > 0.0)
+    if np.any(underflow):
+        a = 0.5 * float(df)
+        z = np.where(underflow, 0.5 * x, 1.0)
+        corr = np.where(z > abs(a - 1.0) * 2.0, np.log1p((a - 1.0) / z), 0.0)
+        asymp_log_p = (a - 1.0) * np.log(z) - z - float(special.gammaln(a)) + corr
+        log_p = np.where(underflow, asymp_log_p, log_p)
+
+    neg_log10 = -log_p / np.log(10.0)
+    return float(neg_log10) if is_scalar else neg_log10
 
 
 def assign_vaccine_platform(exposure_df: pd.DataFrame) -> pd.Series:
@@ -217,7 +256,7 @@ def run_disproportionality_scan(
     chi2_yates = np.where(den > 0.0, num / den, 0.0)
 
     p_value = stats.chi2.sf(chi2_yates, df=1)
-    neg_log10_p = -stats.chi2.logsf(chi2_yates, df=1) / np.log(10.0)
+    neg_log10_p = _chi2_neg_log10_p(chi2_yates, df=1)
 
     # Benjamini-Hochberg FDR multiple-testing correction
     _, fdr_q, _, _ = multipletests(p_value, alpha=fdr_alpha, method="fdr_bh")
@@ -493,7 +532,7 @@ def run_temporal_onset_latency_audit(
 
     summary_df = pd.DataFrame(rows)
     h_stat, kw_p = stats.kruskal(*kw_groups)
-    kw_neg_log10_p = float(-stats.chi2.logsf(h_stat, df=len(kw_groups) - 1) / np.log(10.0))
+    kw_neg_log10_p = float(_chi2_neg_log10_p(h_stat, df=len(kw_groups) - 1))
 
     # Windowed records (0..max_window_days) for crisp publication plotting
     windowed_df = merged.loc[merged["NUMDAYS"] <= max_window_days].copy()

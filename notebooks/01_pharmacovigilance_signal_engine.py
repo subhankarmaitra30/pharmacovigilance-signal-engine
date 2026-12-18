@@ -451,11 +451,11 @@ import seaborn as sns
 
 
 def _place_non_overlapping_labels(ax, df_pts, x_col, y_col, side, y_cap):
-    """Deterministically stagger volcano text annotations to guarantee zero overlap."""
+    """Deterministically stagger volcano text annotations inside axis bounds with zero overlap."""
     if df_pts.empty:
         return
     df_sorted = df_pts.sort_values(y_col, ascending=False).reset_index(drop=True)
-    y_min_gap = y_cap * 0.085
+    y_min_gap = y_cap * 0.095
     placed_y = []
     for _, row in df_sorted.iterrows():
         x_val = float(row[x_col])
@@ -464,11 +464,21 @@ def _place_non_overlapping_labels(ax, df_pts, x_col, y_col, side, y_cap):
         for py in placed_y:
             if abs(y_text - py) < y_min_gap:
                 y_text = py - y_min_gap
-        y_text = max(y_cap * 0.06, y_text)
+        y_text = max(y_cap * 0.08, min(y_cap * 0.98, y_text))
         placed_y.append(y_text)
 
-        x_offset = x_val + 0.35 if side == "right" else x_val - 0.35
-        ha = "left" if side == "right" else "right"
+        # Keep text cleanly inside [-5.9, +5.9] by pointing inward near outer borders
+        if side == "right":
+            if x_val > 2.8:
+                x_offset, ha = x_val - 0.35, "right"
+            else:
+                x_offset, ha = x_val + 0.35, "left"
+        else:
+            if x_val < -2.8:
+                x_offset, ha = x_val + 0.35, "left"
+            else:
+                x_offset, ha = x_val - 0.35, "right"
+
         ax.annotate(
             row["meddra_pt"],
             xy=(x_val, y_val),
@@ -480,7 +490,6 @@ def _place_non_overlapping_labels(ax, df_pts, x_col, y_col, side, y_cap):
             color="#222222",
             arrowprops=dict(arrowstyle="-", color="#888888", lw=0.65, alpha=0.8),
         )
-
 
 def _plot_volcano_panel(ax, df, title, right_label, left_label, y_cap=250.0, min_label_count=50):
     plot_df = df.copy()
@@ -728,7 +737,7 @@ sns.boxplot(
 axes[1].set_title("B. Vaccination-to-Onset Latency by Biological Archetype", fontweight="bold", loc="left", pad=10)
 axes[1].set_xlabel("Onset Latency After Vaccination (NUMDAYS; 0-42 Day Acute Window)")
 axes[1].set_ylabel("")
-axes[1].set_xlim(-1, 44)
+axes[1].set_xlim(-1, 58)
 axes[1].grid(axis="y", visible=False)
 
 # Annotate sample size & full-distribution median on the right of each box
@@ -736,7 +745,7 @@ lat_lookup = latency_summary_df.set_index("meddra_pt")
 for idx, pt in enumerate(order_pts):
     row = lat_lookup.loc[pt]
     axes[1].text(
-        43.3,
+        57.0,
         idx,
         f"med={row['median_days']:.0f}d (n={int(row['n_reports']):,})",
         ha="right",
@@ -748,12 +757,12 @@ for idx, pt in enumerate(order_pts):
     )
 
 axes[1].text(
-    0.98,
-    0.04,
+    0.76,
+    0.96,
     f"Kruskal-Wallis H = {kw_meta['kruskal_wallis_H']:,.1f}\nExact -log10(p) = {kw_meta['kruskal_wallis_neg_log10_p']:,.1f}",
     transform=axes[1].transAxes,
     ha="right",
-    va="bottom",
+    va="top",
     fontsize=8.2,
     bbox=dict(boxstyle="round,pad=0.4", facecolor="#F8F9FA", edgecolor="#CCCCCC", alpha=0.95),
 )
