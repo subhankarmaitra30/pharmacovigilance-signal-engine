@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "Pharmacovigilance Signal Engine (pv_engine)"
+message: "If you use this pipeline or statistical methodology in your research, please cite it as below."
+type: software
+authors:
+  - family-names: "Maitra"
+    given-names: "Subhankar"
+repository-code: "https://github.com/subhankarmaitra30/pharmacovigilance-signal-engine"
+version: "1.0.0"
+date-released: "2026-12-16"
+license: "MIT"
+keywords:
+  - pharmacovigilance
+  - vaers
+  - computational-epidemiology
+  - biostatistics
+  - disproportionality-analysis
+  - meddra
+  - apache-parquet
+  - benjamini-hochberg
+  - mantel-haenszel

@@ -109,6 +109,11 @@ VAERS is a passive, spontaneous surveillance system. Reports are unverified, lac
 
 ---
 
+## Methodology Card & Academic Citation
+
+* Full statistical specifications, relational integrity guardrails, and passive-surveillance caveats are documented in **[`docs/METHODOLOGY_AND_DATA_CARD.md`](docs/METHODOLOGY_AND_DATA_CARD.md)**.
+* To cite this pipeline in academic work, use GitHub's **Cite this repository** button (powered by [`CITATION.cff`](CITATION.cff)).
+
 ## License
 
 Released under the MIT License.
